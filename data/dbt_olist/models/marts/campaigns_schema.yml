@@ -1,0 +1,8 @@
+version: 2
+
+models:
+  - name: dim_campaigns
+    description: "Marketing campaigns with channel, dates, target state and spend (synthetic)."
+    columns:
+      - name: campaign_id
+        tests: [unique, not_null]
