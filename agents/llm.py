@@ -1,5 +1,6 @@
 """One place to create the LLM, with automatic fallback to other models."""
 import os
+import time
 from functools import lru_cache
 from pathlib import Path
 
@@ -10,13 +11,20 @@ ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
-FALLBACK_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.5-flash"]
+DEFAULT_FALLBACKS = "gemini-3.5-flash"
+ROUNDS = 3                          # how many times we go through the whole model list
+_unavailable: set[str] = set()      # models that do not exist for this key
 
 
 def model_chain() -> list[str]:
-    """The model from .env first, then the fallbacks (no duplicates)."""
+    """GEMINI_MODEL first, then GEMINI_FALLBACKS (comma-separated), no duplicates."""
     primary = os.environ.get("GEMINI_MODEL", DEFAULT_MODEL)
-    return [primary] + [m for m in FALLBACK_MODELS if m != primary]
+    fallbacks = os.environ.get("GEMINI_FALLBACKS", DEFAULT_FALLBACKS).split(",")
+    chain = []
+    for name in [primary] + [m.strip() for m in fallbacks]:
+        if name and name not in chain:
+            chain.append(name)
+    return chain
 
 
 @lru_cache(maxsize=8)
@@ -27,7 +35,7 @@ def get_llm(model: str | None = None) -> ChatGoogleGenerativeAI:
     return ChatGoogleGenerativeAI(
         model=model or model_chain()[0],
         google_api_key=key,
-        max_retries=2,   # a couple of quick retries, then we move on to the next model
+        max_retries=1,   # one quick retry, then we move on to the next model
         timeout=60,
     )
 
@@ -46,25 +54,36 @@ def text_of(message) -> str:
     return "".join(parts)
 
 
-def invoke_text(prompt) -> str:
-    """Ask the LLM for text. If a model is overloaded or fails, try the next one."""
+def _run(make_call):
+    """Try each model in turn. If all fail, wait a little and go round again."""
     last_error = None
-    for name in model_chain():
-        try:
-            return text_of(get_llm(name).invoke(prompt))
-        except Exception as e:  # noqa: BLE001 - any failure means "try the next model"
-            last_error = e
-            print(f"[llm] {name} failed ({type(e).__name__}); trying next model")
-    raise last_error
+    for round_no in range(ROUNDS):
+        if all(name in _unavailable for name in model_chain()):
+            break
+        for name in model_chain():
+            if name in _unavailable:
+                continue
+            try:
+                return make_call(get_llm(name))
+            except Exception as e:  # noqa: BLE001 - any failure means "try the next model"
+                last_error = e
+                if "NotFound" in type(e).__name__ or "404" in str(e):
+                    _unavailable.add(name)
+                    print(f"[llm] {name} does not exist for this key; skipping it")
+                else:
+                    print(f"[llm] {name} failed ({type(e).__name__}); trying next model")
+        if round_no < ROUNDS - 1:
+            wait = 5 * (3 ** round_no)   # 5 seconds, then 15 seconds
+            print(f"[llm] all models failed; waiting {wait}s, then trying again")
+            time.sleep(wait)
+    raise last_error or RuntimeError("No usable Gemini model. Check GEMINI_MODEL in .env.")
+
+
+def invoke_text(prompt) -> str:
+    """Ask the LLM for text, with fallback across models."""
+    return _run(lambda llm: text_of(llm.invoke(prompt)))
 
 
 def invoke_structured(schema, prompt):
     """Ask the LLM for a reply in the shape of a Pydantic class, with the same fallback."""
-    last_error = None
-    for name in model_chain():
-        try:
-            return get_llm(name).with_structured_output(schema).invoke(prompt)
-        except Exception as e:  # noqa: BLE001
-            last_error = e
-            print(f"[llm] {name} failed ({type(e).__name__}); trying next model")
-    raise last_error
+    return _run(lambda llm: llm.with_structured_output(schema).invoke(prompt))
