@@ -86,7 +86,7 @@ DATA{note}:
     return answer
 
 
-def ask_sql(question: str) -> dict:
+def ask_sql(question: str, with_answer: bool = True) -> dict:
     previous_sql, problem = "", ""
     for attempt in range(1, MAX_ATTEMPTS + 1):
         plan = invoke_structured(SQLPlan, build_prompt(question, previous_sql, problem))
@@ -105,7 +105,7 @@ def ask_sql(question: str) -> dict:
                 "columns": columns,
                 "rows": rows,
                 "attempts": attempt,
-                "answer": summarize(question, columns, rows),
+                                "answer": summarize(question, columns, rows) if with_answer else "",
             }
         print(f"[agent] attempt {attempt} failed: {problem}")
     return {"status": "failed", "explanation": problem, "attempts": MAX_ATTEMPTS}
